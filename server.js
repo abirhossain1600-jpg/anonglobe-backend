@@ -21,13 +21,13 @@ const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "5663722482";
 
 // মেমরি স্টোরেজ
 let waitingQueue = [];
-const activePairs = new Map();     // socket.id -> partnerSocket.id
-const chatHistory = new Map();     // pairKey -> [last 15 messages]
-const userWarnings = new Map();    // ip -> count
-const bannedUsers = new Map();     // ip -> unbanTimestamp
-const userCountries = new Map();   // socket.id -> country
-const userIPs = new Map();         // socket.id -> ip
-const pendingReports = new Map();  // reportId -> { ip, socketId }
+const activePairs = new Map();
+const chatHistory = new Map();
+const userWarnings = new Map();
+const bannedUsers = new Map();
+const userCountries = new Map();
+const userIPs = new Map();
+const pendingReports = new Map();
 
 // টেলিগ্রাম API রিকোয়েস্ট হেল্পার (IPv4 ফোর্স করা)
 function telegramRequest(method, body = {}) {
@@ -38,7 +38,7 @@ function telegramRequest(method, body = {}) {
       port: 443,
       path: `/bot${TELEGRAM_BOT_TOKEN}/${method}`,
       method: 'POST',
-      family: 4, // IPv4 ফোর্স করা হলো
+      family: 4,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(payload)
@@ -106,7 +106,6 @@ async function pollTelegramUpdates() {
         const cq = update.callback_query;
         if (!cq || !cq.data) continue;
 
-        // শুধু অ্যাডমিন (আপনার Chat ID) থেকেই অ্যাকশন নেওয়া যাবে
         if (String(cq.from.id) !== String(TELEGRAM_CHAT_ID)) {
           await telegramRequest('answerCallbackQuery', {
             callback_query_id: cq.id,
@@ -126,7 +125,6 @@ async function pollTelegramUpdates() {
           const until = Date.now() + hours * 60 * 60 * 1000;
           bannedUsers.set(target.ip, until);
 
-          // ইউজার অনলাইনে থাকলে সাথে সাথে ব্যান স্ক্রিন দেখিয়ে চ্যাট কেটে দেওয়া
           for (const [sId, sIp] of userIPs.entries()) {
             if (sIp === target.ip) {
               const s = io.sockets.sockets.get(sId);
@@ -149,7 +147,6 @@ async function pollTelegramUpdates() {
           text: statusText
         });
 
-        // বাটন সরিয়ে স্ট্যাটাস আপডেট করে দেওয়া
         if (cq.message && cq.message.chat && cq.message.message_id) {
           await telegramRequest('editMessageText', {
             chat_id: cq.message.chat.id,
@@ -246,10 +243,13 @@ io.on('connection', (socket) => {
     }
   });
 
-  // মেসেজ পাঠানো (৩ বার ওয়ার্নিংয়ের পর ১ ঘণ্টা ব্যান)
+  // মেসেজ পাঠানো (ঘোস্ট চ্যাট ফিক্স + ৩ বার ওয়ার্নিংয়ের পর ১ ঘণ্টা ব্যান)
   socket.on('send_message', (msg) => {
     const partnerId = activePairs.get(socket.id);
-    if (!partnerId) return;
+    if (!partnerId) {
+      socket.emit('partner_disconnected', { reason: 'left' });
+      return;
+    }
 
     const currentBan = bannedUsers.get(ip);
     if (currentBan && Date.now() < currentBan) {
@@ -318,7 +318,6 @@ io.on('connection', (socket) => {
     const reportId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     pendingReports.set(reportId, { ip: reportedIP, socketId: partnerId });
 
-    // ১ ঘণ্টা পর মেমরি থেকে রিপোর্ট আইডি পরিষ্কার করা
     setTimeout(() => pendingReports.delete(reportId), 60 * 60 * 1000);
 
     const pairKey = [socket.id, partnerId].sort().join('_');
@@ -354,5 +353,5 @@ io.on('connection', (socket) => {
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log(`AnonGlobe server running on port ${PORT}`);
-  pollTelegramUpdates(); // টেলিগ্রাম বাটন লিসেনার চালু
+  pollTelegramUpdates();
 });
