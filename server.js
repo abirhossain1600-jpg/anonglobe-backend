@@ -1,5 +1,6 @@
 const express = require('express');
 const http = require('http');
+const https = require('https');
 const { Server } = require('socket.io');
 const cors = require('cors');
 
@@ -26,23 +27,38 @@ const userWarnings = new Map();    // ip -> count
 const bannedUsers = new Map();     // ip -> unbanTimestamp
 const userCountries = new Map();   // socket.id -> country
 
-// টেলিগ্রামে রিপোর্ট পাঠানোর আপডেট করা ফাংশন
-async function sendTelegramReport(text) {
-  try {
-    const cleanText = text.replace(/<[^>]*>/g, '');
-    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: TELEGRAM_CHAT_ID,
-        text: cleanText
-      })
-    });
-    const result = await res.json();
-    console.log("Telegram Response:", result);
-  } catch (err) {
-    console.error("Telegram Error:", err);
-  }
+// টেলিগ্রামে রিপোর্ট পাঠানোর ফাংশন (IPv4 ফোর্স করা, যাতে Render-এ টাইমআউট না হয়)
+function sendTelegramReport(text) {
+  const cleanText = text.replace(/<[^>]*>/g, '');
+  const payload = JSON.stringify({
+    chat_id: TELEGRAM_CHAT_ID,
+    text: cleanText
+  });
+
+  const options = {
+    hostname: 'api.telegram.org',
+    port: 443,
+    path: `/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+    method: 'POST',
+    family: 4, // IPv4 ফোর্স করা হলো
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload)
+    }
+  };
+
+  const req = https.request(options, (res) => {
+    let data = '';
+    res.on('data', chunk => { data += chunk; });
+    res.on('end', () => console.log('Telegram Response:', data));
+  });
+
+  req.on('error', (err) => {
+    console.error('Telegram Error:', err);
+  });
+
+  req.write(payload);
+  req.end();
 }
 
 // লিংক, ইমেইল এবং ফোন নাম্বার ডিটেকশন
