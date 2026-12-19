@@ -15,19 +15,19 @@ const io = new Server(server, {
   }
 });
 
-// টেলিগ্রাম বট কনফিগারেশন (Environment variable না থাকলে ডিফল্ট ভ্যালু ব্যবহার করবে)
+// টেলিগ্রাম বট কনফিগারেশন
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "8952723564:AAHPEytBkCLcR1l6M4VW-qMA0Q7btHSqvvs";
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "5663722482";
 
 // মেমরি স্টোরেজ
 let waitingQueue = [];
-const activePairs = new Map();     // socket.id -> partnerSocket.id
-const chatHistory = new Map();     // pairKey -> [last 15 messages]
-const userWarnings = new Map();    // ip -> count
-const bannedUsers = new Map();     // ip -> unbanTimestamp
-const userCountries = new Map();   // socket.id -> country
+const activePairs = new Map();
+const chatHistory = new Map();
+const userWarnings = new Map();
+const bannedUsers = new Map();
+const userCountries = new Map();
 
-// টেলিগ্রামে রিপোর্ট পাঠানোর ফাংশন (IPv4 ফোর্স করা, যাতে Render-এ টাইমআউট না হয়)
+// টেলিগ্রামে রিপোর্ট পাঠানোর ফাংশন (IPv4 ফোর্স করা)
 function sendTelegramReport(text) {
   const cleanText = text.replace(/<[^>]*>/g, '');
   const payload = JSON.stringify({
@@ -40,7 +40,7 @@ function sendTelegramReport(text) {
     port: 443,
     path: `/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
     method: 'POST',
-    family: 4, // IPv4 ফোর্স করা হলো
+    family: 4,
     headers: {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(payload)
@@ -76,7 +76,7 @@ function getUserIP(socket) {
   return socket.handshake.address || socket.id;
 }
 
-// চ্যাট ছাড়ার হ্যান্ডলার (left vs disconnected আলাদা করার জন্য)
+// চ্যাট ছাড়ার হ্যান্ডলার
 function leaveChat(socket, reason = 'left') {
   waitingQueue = waitingQueue.filter(s => s.id !== socket.id);
   const partnerId = activePairs.get(socket.id);
@@ -122,8 +122,6 @@ io.on('connection', (socket) => {
 
     leaveChat(socket, 'left');
     userCountries.set(socket.id, country || 'Global 🌍');
-
-    // কিউ থেকে পুরনো বা ডিসকানেক্টেড সকেট বাদ দেওয়া
     waitingQueue = waitingQueue.filter(s => s.connected && s.id !== socket.id);
 
     if (waitingQueue.length > 0) {
@@ -142,7 +140,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // মেসেজ পাঠানো
+  // মেসেজ পাঠানো (৩ বার ওয়ার্নিংয়ের পর ১ ঘণ্টা ব্যান)
   socket.on('send_message', (msg) => {
     const partnerId = activePairs.get(socket.id);
     if (!partnerId) return;
@@ -156,12 +154,11 @@ io.on('connection', (socket) => {
     const text = (msg.text || '').trim();
     if (!text) return;
 
-    // লিংক / ইমেইল / নাম্বার চেক ও ওয়ার্নিং সিস্টেম
     if (containsForbiddenInfo(text)) {
       const count = (userWarnings.get(ip) || 0) + 1;
       userWarnings.set(ip, count);
 
-      if (count >= 2) {
+      if (count >= 3) {
         const until = Date.now() + 60 * 60 * 1000; // ১ ঘণ্টা ব্যান
         bannedUsers.set(ip, until);
         socket.emit('banned', { until });
@@ -169,7 +166,7 @@ io.on('connection', (socket) => {
         return;
       } else {
         socket.emit('warning', {
-          message: 'Warning 1/2: Links, emails & phone numbers are strictly forbidden! Next violation = 1 hour ban.'
+          message: `Warning ${count}/3: Links, emails & phone numbers are strictly forbidden! 3rd violation = 1 hour ban.`
         });
       }
     }
@@ -186,7 +183,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // রিঅ্যাকশন পাঠানো
+  // রিঅ্যাকশন
   socket.on('react_message', (data) => {
     const partnerId = activePairs.get(socket.id);
     if (!partnerId) return;
@@ -230,10 +227,8 @@ io.on('connection', (socket) => {
     sendTelegramReport(reportText);
   });
 
-  // নিজে থেকে Next / Stop চাপলে
   socket.on('leave_chat', () => leaveChat(socket, 'left'));
 
-  // ইন্টারনেট চলে গেলে বা ব্রাউজার/ট্যাব বন্ধ করে দিলে
   socket.on('disconnect', () => {
     leaveChat(socket, 'disconnected');
     userCountries.delete(socket.id);
