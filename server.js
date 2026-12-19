@@ -9,19 +9,14 @@ app.use(cors());
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
-  }
+  cors: { origin: "*", methods: ["GET", "POST"] }
 });
 
-// টেলিগ্রাম বট কনফিগারেশন
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "8952723564:AAHPEytBkCLcR1l6M4VW-qMA0Q7btHSqvvs";
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "5663722482";
 
 const AWAY_GRACE_MS = 45 * 1000;
 
-// মেমরি স্টোরেজ
 let waitingQueue = [];
 const activePairs = new Map();
 const clientSockets = new Map();
@@ -29,22 +24,22 @@ const socketToClient = new Map();
 const awayTimers = new Map();
 const clientAwayState = new Map();
 
+// চ্যাট সেশন ট্র্যাকিং ("Not strangers anymore" ফিচারের জন্য)
+const chatMeta = new Map();        // pairKey -> { counts: {}, tainted: false, offered: false, isFriend: false, responses: {} }
 const chatHistory = new Map();
 const userWarnings = new Map();
-const bannedUsers = new Map();     // ip -> { until, banId, reason, desc, word }
-const banIdToIP = new Map();       // banId -> ip
+const bannedUsers = new Map();
+const banIdToIP = new Map();
 const userCountries = new Map();
 const userIPs = new Map();
 const pendingReports = new Map();
 
-// ইউনিক Ban ID জেনারেটর (যেমন: B-WRPD-FHYE)
 function generateBanId() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const part = (len) => Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
   return `B-${part(4)}-${part(4)}`;
 }
 
-// টেলিগ্রাম API রিকোয়েস্ট হেল্পার (IPv4 ফোর্স করা)
 function telegramRequest(method, body = {}) {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
@@ -59,7 +54,6 @@ function telegramRequest(method, body = {}) {
         'Content-Length': Buffer.byteLength(payload)
       }
     };
-
     const req = https.request(options, (res) => {
       let data = '';
       res.on('data', chunk => { data += chunk; });
@@ -68,60 +62,46 @@ function telegramRequest(method, body = {}) {
         catch { resolve({ ok: false, raw: data }); }
       });
     });
-
     req.on('error', (err) => reject(err));
     req.write(payload);
     req.end();
   });
 }
 
-// টেলিগ্রামে রিপোর্ট ও অ্যাকশন বাটন পাঠানো
 async function sendTelegramReport(text, reportId) {
   try {
     const cleanText = text.replace(/<[^>]*>/g, '');
-    const replyMarkup = reportId ? {
-      inline_keyboard: [
-        [
-          { text: '🚫 Ban 1 Hour', callback_data: `ban1h:${reportId}` },
-          { text: '⛔ Ban 24 Hours', callback_data: `ban24h:${reportId}` }
-        ],
-        [
-          { text: '✅ Ignore', callback_data: `ignore:${reportId}` }
-        ]
-      ]
-    } : undefined;
-
     await telegramRequest('sendMessage', {
       chat_id: TELEGRAM_CHAT_ID,
       text: cleanText,
-      reply_markup: replyMarkup
+      reply_markup: reportId ? {
+        inline_keyboard: [
+          [
+            { text: '🚫 Ban 1 Hour', callback_data: `ban1h:${reportId}` },
+            { text: '⛔ Ban 24 Hours', callback_data: `ban24h:${reportId}` }
+          ],
+          [{ text: '✅ Ignore', callback_data: `ignore:${reportId}` }]
+        ]
+      } : undefined
     });
-  } catch (err) {
-    console.error('Telegram Error:', err);
-  }
+  } catch (err) { console.error('Telegram Error:', err); }
 }
 
-// টেলিগ্রামে আপিল পাঠানো (Unban / Reject বাটনসহ)
 async function sendTelegramAppeal(text, banId) {
   try {
     await telegramRequest('sendMessage', {
       chat_id: TELEGRAM_CHAT_ID,
       text,
       reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '✅ Unban User', callback_data: `unban:${banId}` },
-            { text: '❌ Reject Appeal', callback_data: `reject:${banId}` }
-          ]
-        ]
+        inline_keyboard: [[
+          { text: '✅ Unban User', callback_data: `unban:${banId}` },
+          { text: '❌ Reject Appeal', callback_data: `reject:${banId}` }
+        ]]
       }
     });
-  } catch (err) {
-    console.error('Telegram Appeal Error:', err);
-  }
+  } catch (err) { console.error('Telegram Appeal Error:', err); }
 }
 
-// টেলিগ্রাম বাটন ক্লিক শোনার জন্য পোলিং
 let lastUpdateId = 0;
 async function pollTelegramUpdates() {
   try {
@@ -130,24 +110,17 @@ async function pollTelegramUpdates() {
       timeout: 20,
       allowed_updates: ['callback_query']
     });
-
     if (res && res.ok && Array.isArray(res.result)) {
       for (const update of res.result) {
         lastUpdateId = update.update_id;
         const cq = update.callback_query;
         if (!cq || !cq.data) continue;
-
         if (String(cq.from.id) !== String(TELEGRAM_CHAT_ID)) {
-          await telegramRequest('answerCallbackQuery', {
-            callback_query_id: cq.id,
-            text: 'Unauthorized!'
-          });
+          await telegramRequest('answerCallbackQuery', { callback_query_id: cq.id, text: 'Unauthorized!' });
           continue;
         }
-
         const [action, refId] = cq.data.split(':');
         let statusText = '';
-
         if (action === 'ban1h' || action === 'ban24h') {
           const target = pendingReports.get(refId);
           if (!target) {
@@ -157,15 +130,13 @@ async function pollTelegramUpdates() {
             const until = Date.now() + hours * 60 * 60 * 1000;
             const banId = generateBanId();
             const banRecord = {
-              until,
-              banId,
+              until, banId,
               reason: target.reason || 'Reported for Rule Violation',
               desc: 'A moderator reviewed your chat and issued a temporary ban.',
               word: target.lastMessage || ''
             };
             bannedUsers.set(target.ip, banRecord);
             banIdToIP.set(banId, target.ip);
-
             for (const [cId, cIp] of userIPs.entries()) {
               if (cIp === target.ip) {
                 const s = getSocketByClient(cId);
@@ -173,7 +144,6 @@ async function pollTelegramUpdates() {
                 leaveChat(cId, 'disconnected');
               }
             }
-
             pendingReports.delete(refId);
             statusText = `✅ User banned for ${hours}h (ID: ${banId})`;
           }
@@ -186,7 +156,6 @@ async function pollTelegramUpdates() {
             bannedUsers.delete(targetIp);
             userWarnings.delete(targetIp);
             banIdToIP.delete(refId);
-
             for (const [cId, cIp] of userIPs.entries()) {
               if (cIp === targetIp) {
                 const s = getSocketByClient(cId);
@@ -194,18 +163,11 @@ async function pollTelegramUpdates() {
               }
             }
             statusText = `✅ Unbanned ${refId}!`;
-          } else {
-            statusText = '⚠️ Ban already expired or unbanned.';
-          }
+          } else { statusText = '⚠️ Ban already expired or unbanned.'; }
         } else if (action === 'reject') {
           statusText = `❌ Appeal rejected for ${refId}.`;
         }
-
-        await telegramRequest('answerCallbackQuery', {
-          callback_query_id: cq.id,
-          text: statusText
-        });
-
+        await telegramRequest('answerCallbackQuery', { callback_query_id: cq.id, text: statusText });
         if (cq.message && cq.message.chat && cq.message.message_id) {
           await telegramRequest('editMessageText', {
             chat_id: cq.message.chat.id,
@@ -215,25 +177,29 @@ async function pollTelegramUpdates() {
         }
       }
     }
-  } catch (err) {
-    console.error('Telegram Poll Error:', err.message);
-  } finally {
-    setTimeout(pollTelegramUpdates, 2000);
-  }
+  } catch (err) { console.error('Telegram Poll Error:', err.message); }
+  finally { setTimeout(pollTelegramUpdates, 2000); }
 }
 
-// নিষিদ্ধ কনটেন্ট ও শব্দ ডিটেকশন
-function findForbiddenContent(text) {
-  const urlMatch = text.match(/(https?:\/\/\S+|www\.\S+|[a-zA-Z0-9-]+\.(com|net|org|io|me|xyz|info|bd|co|app|link))/i);
-  if (urlMatch) return { reason: 'Sharing Forbidden Links', word: urlMatch[0] };
-
-  const emailMatch = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/i);
-  if (emailMatch) return { reason: 'Sharing Email Address', word: emailMatch[0] };
-
+// ফ্রেন্ড চ্যাটে লিংক অনুমোদিত, কিন্তু ফোন নাম্বার সবসময় ব্লকড
+function findForbiddenContent(text, isFriend = false) {
   const phoneMatch = text.match(/(\+?\d[\d\s\-()]{7,}\d)/);
   if (phoneMatch) return { reason: 'Sharing Phone Number', word: phoneMatch[0] };
 
+  if (!isFriend) {
+    const urlMatch = text.match(/(https?:\/\/\S+|www\.\S+|[a-zA-Z0-9-]+\.(com|net|org|io|me|xyz|info|bd|co|app|link))/i);
+    if (urlMatch) return { reason: 'Sharing Forbidden Links', word: urlMatch[0] };
+
+    const emailMatch = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/i);
+    if (emailMatch) return { reason: 'Sharing Email Address', word: emailMatch[0] };
+  }
   return null;
+}
+
+// ফ্রেন্ড অফার সেফটি চেক (বাজে কথা বা ১৮ বছরের কম বললে অফার বন্ধ থাকবে)
+function isUnsafeForFriendOffer(text) {
+  const badPattern = /(under\s?18|i\s?am\s?1[0-7]|porn|sex|nude|fuck|bitch|madarchod|magi|khanki|bal|choda)/i;
+  return badPattern.test(text);
 }
 
 function getUserIP(socket) {
@@ -249,26 +215,19 @@ function getSocketByClient(clientId) {
 
 function clearAwayTimer(clientId) {
   const timer = awayTimers.get(clientId);
-  if (timer) {
-    clearTimeout(timer);
-    awayTimers.delete(clientId);
-  }
+  if (timer) { clearTimeout(timer); awayTimers.delete(clientId); }
 }
 
 function markAway(clientId, partnerReason = 'disconnected') {
   const partnerId = activePairs.get(clientId);
   if (!partnerId) return;
-
   if (!clientAwayState.get(clientId)) {
     clientAwayState.set(clientId, true);
     const partnerSocket = getSocketByClient(partnerId);
     if (partnerSocket) partnerSocket.emit('partner_away');
   }
-
   clearAwayTimer(clientId);
-  const timer = setTimeout(() => {
-    leaveChat(clientId, partnerReason);
-  }, AWAY_GRACE_MS);
+  const timer = setTimeout(() => leaveChat(clientId, partnerReason), AWAY_GRACE_MS);
   awayTimers.set(clientId, timer);
 }
 
@@ -276,7 +235,6 @@ function markBack(clientId) {
   clearAwayTimer(clientId);
   const wasAway = clientAwayState.get(clientId);
   clientAwayState.set(clientId, false);
-
   const partnerId = activePairs.get(clientId);
   if (partnerId && wasAway) {
     const partnerSocket = getSocketByClient(partnerId);
@@ -293,9 +251,9 @@ function leaveChat(clientId, reason = 'left') {
   if (partnerId) {
     clearAwayTimer(partnerId);
     clientAwayState.delete(partnerId);
-
     const pairKey = [clientId, partnerId].sort().join('_');
     chatHistory.delete(pairKey);
+    chatMeta.delete(pairKey);
 
     const partnerSocket = getSocketByClient(partnerId);
     if (partnerSocket) partnerSocket.emit('partner_disconnected', { reason });
@@ -305,9 +263,7 @@ function leaveChat(clientId, reason = 'left') {
   }
 }
 
-app.get('/', (req, res) => {
-  res.send('AnonGlobe Backend is running!');
-});
+app.get('/', (req, res) => { res.send('AnonGlobe Backend is running!'); });
 
 io.on('connection', (socket) => {
   const ip = getUserIP(socket);
@@ -316,10 +272,8 @@ io.on('connection', (socket) => {
   clientSockets.set(clientId, socket.id);
   socketToClient.set(socket.id, clientId);
   userIPs.set(clientId, ip);
-
   io.emit('online_count', io.engine.clientsCount);
 
-  // ব্যান চেক
   const banRecord = bannedUsers.get(ip);
   if (banRecord && Date.now() < banRecord.until) {
     socket.emit('banned', banRecord);
@@ -329,14 +283,12 @@ io.on('connection', (socket) => {
     userWarnings.delete(ip);
   }
 
-  // আপিল রিসিভ করে টেলিগ্রামে পাঠানো
   socket.on('submit_appeal', ({ banId, message }) => {
     const cleanMsg = (message || '').trim().slice(0, 1000);
     if (!banId || !cleanMsg) {
       socket.emit('appeal_received', { ok: false, message: 'Invalid appeal.' });
       return;
     }
-
     const appealText = [
       '📩 AnonGlobe Ban Appeal',
       `Ban ID: ${banId}`,
@@ -345,7 +297,6 @@ io.on('connection', (socket) => {
       '--- Appeal Message ---',
       cleanMsg
     ].join('\n');
-
     sendTelegramAppeal(appealText, banId);
     socket.emit('appeal_received', { ok: true, message: '✅ Appeal sent! A moderator will review it soon.' });
   });
@@ -355,9 +306,7 @@ io.on('connection', (socket) => {
     const partnerId = activePairs.get(clientId);
     if (partnerId) {
       markBack(clientId);
-      socket.emit('session_resumed', {
-        partnerCountry: userCountries.get(partnerId) || 'Global 🌍'
-      });
+      socket.emit('session_resumed', { partnerCountry: userCountries.get(partnerId) || 'Global 🌍' });
     } else {
       socket.emit('session_expired');
     }
@@ -366,13 +315,42 @@ io.on('connection', (socket) => {
   socket.on('user_away', () => markAway(clientId, 'disconnected'));
   socket.on('user_back', () => markBack(clientId));
 
+  // ফ্রেন্ড লিস্ট থেকে সরাসরি চ্যাট শুরু করা
+  socket.on('start_friend_chat', ({ friendId, country }) => {
+    const currentBan = bannedUsers.get(ip);
+    if (currentBan && Date.now() < currentBan.until) {
+      socket.emit('banned', currentBan);
+      return;
+    }
+    userCountries.set(clientId, country || 'Global 🌍');
+    const friendSocket = getSocketByClient(friendId);
+    if (!friendSocket) {
+      socket.emit('friend_unavailable', { message: 'Your friend is currently offline.' });
+      return;
+    }
+    if (activePairs.has(friendId)) {
+      socket.emit('friend_unavailable', { message: 'Your friend is currently in another chat.' });
+      return;
+    }
+
+    leaveChat(clientId, 'left');
+    activePairs.set(clientId, friendId);
+    activePairs.set(friendId, clientId);
+
+    const pairKey = [clientId, friendId].sort().join('_');
+    chatHistory.set(pairKey, []);
+    chatMeta.set(pairKey, { counts: {}, tainted: true, offered: true, isFriend: true, responses: {} });
+
+    socket.emit('matched', { partnerCountry: userCountries.get(friendId) || 'Global 🌍', isFriend: true, partnerId: friendId });
+    friendSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍', isFriend: true, partnerId: clientId });
+  });
+
   socket.on('find_partner', ({ country }) => {
     const currentBan = bannedUsers.get(ip);
     if (currentBan && Date.now() < currentBan.until) {
       socket.emit('banned', currentBan);
       return;
     }
-
     leaveChat(clientId, 'left');
     userCountries.set(clientId, country || 'Global 🌍');
     waitingQueue = waitingQueue.filter(id => id !== clientId && getSocketByClient(id));
@@ -384,15 +362,41 @@ io.on('connection', (socket) => {
 
       const pairKey = [clientId, partnerId].sort().join('_');
       chatHistory.set(pairKey, []);
+      chatMeta.set(pairKey, { counts: { [clientId]: 0, [partnerId]: 0 }, tainted: false, offered: false, isFriend: false, responses: {} });
 
       const partnerSocket = getSocketByClient(partnerId);
-      socket.emit('matched', { partnerCountry: userCountries.get(partnerId) || 'Global 🌍' });
+      socket.emit('matched', { partnerCountry: userCountries.get(partnerId) || 'Global 🌍', isFriend: false, partnerId });
       if (partnerSocket) {
-        partnerSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍' });
+        partnerSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍', isFriend: false, partnerId: clientId });
       }
     } else {
       waitingQueue.push(clientId);
       socket.emit('waiting');
+    }
+  });
+
+  // Not Strangers Anymore রেসপন্স
+  socket.on('friend_response', ({ accept }) => {
+    const partnerId = activePairs.get(clientId);
+    if (!partnerId) return;
+    const pairKey = [clientId, partnerId].sort().join('_');
+    const meta = chatMeta.get(pairKey);
+    if (!meta || meta.isFriend || meta.declined) return;
+
+    if (!accept) {
+      meta.declined = true;
+      socket.emit('friend_declined_silent');
+      return;
+    }
+
+    meta.responses[clientId] = true;
+    if (meta.responses[partnerId]) {
+      meta.isFriend = true;
+      const partnerSocket = getSocketByClient(partnerId);
+      socket.emit('friend_matched', { friendId: partnerId, country: userCountries.get(partnerId) || 'Global 🌍' });
+      if (partnerSocket) {
+        partnerSocket.emit('friend_matched', { friendId: clientId, country: userCountries.get(clientId) || 'Global 🌍' });
+      }
     }
   });
 
@@ -402,29 +406,30 @@ io.on('connection', (socket) => {
       socket.emit('partner_disconnected', { reason: 'left' });
       return;
     }
-
     const currentBan = bannedUsers.get(ip);
     if (currentBan && Date.now() < currentBan.until) {
       socket.emit('banned', currentBan);
       return;
     }
-
     const text = (msg.text || '').trim();
     if (!text) return;
 
-    const violation = findForbiddenContent(text);
+    const pairKey = [clientId, partnerId].sort().join('_');
+    const meta = chatMeta.get(pairKey);
+    const isFriend = meta ? meta.isFriend : false;
+
+    const violation = findForbiddenContent(text, isFriend);
     if (violation) {
+      if (meta) meta.tainted = true;
       const count = (userWarnings.get(ip) || 0) + 1;
       userWarnings.set(ip, count);
-
       if (count >= 3) {
         const until = Date.now() + 60 * 60 * 1000;
         const banId = generateBanId();
         const newBan = {
-          until,
-          banId,
+          until, banId,
           reason: violation.reason,
-          desc: 'You kept sending forbidden links, emails, or phone numbers after the warnings.',
+          desc: isFriend ? 'Phone numbers are forbidden even in friend chats.' : 'You kept sending forbidden links, emails, or phone numbers after the warnings.',
           word: violation.word
         };
         bannedUsers.set(ip, newBan);
@@ -434,12 +439,27 @@ io.on('connection', (socket) => {
         return;
       } else {
         socket.emit('warning', {
-          message: `Warning ${count}/3: Links, emails & phone numbers are strictly forbidden! 3rd violation = 1 hour ban.`
+          message: isFriend
+            ? `Warning ${count}/3: Phone numbers are strictly forbidden, even between friends!`
+            : `Warning ${count}/3: Links, emails & phone numbers are strictly forbidden! 3rd violation = 1 hour ban.`
         });
       }
     }
 
-    const pairKey = [clientId, partnerId].sort().join('_');
+    if (meta && !meta.isFriend) {
+      if (isUnsafeForFriendOffer(text)) meta.tainted = true;
+      meta.counts[clientId] = (meta.counts[clientId] || 0) + 1;
+
+      const myCount = meta.counts[clientId] || 0;
+      const partnerCount = meta.counts[partnerId] || 0;
+      if (!meta.offered && !meta.tainted && myCount >= 10 && partnerCount >= 10) {
+        meta.offered = true;
+        const partnerSocket = getSocketByClient(partnerId);
+        socket.emit('friend_offer_available');
+        if (partnerSocket) partnerSocket.emit('friend_offer_available');
+      }
+    }
+
     const history = chatHistory.get(pairKey) || [];
     history.push({ sender: clientId, text, time: new Date().toISOString() });
     if (history.length > 15) history.shift();
@@ -466,7 +486,6 @@ io.on('connection', (socket) => {
   socket.on('report_user', ({ reason, note }) => {
     const partnerId = activePairs.get(clientId);
     if (!partnerId) return;
-
     const reportedIP = userIPs.get(partnerId) || partnerId;
     const pairKey = [clientId, partnerId].sort().join('_');
     const history = chatHistory.get(pairKey) || [];
@@ -474,12 +493,10 @@ io.on('connection', (socket) => {
 
     const reportId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     pendingReports.set(reportId, {
-      ip: reportedIP,
-      clientId: partnerId,
+      ip: reportedIP, clientId: partnerId,
       reason: reason || 'Reported for Rule Violation',
       lastMessage: lastPartnerMsg ? lastPartnerMsg.text.slice(0, 80) : ''
     });
-
     setTimeout(() => pendingReports.delete(reportId), 60 * 60 * 1000);
 
     const formattedHistory = history
@@ -496,7 +513,6 @@ io.on('connection', (socket) => {
       '--- Last 15 Messages ---',
       formattedHistory || '(No messages yet)'
     ].join('\n');
-
     sendTelegramReport(reportText, reportId);
   });
 
