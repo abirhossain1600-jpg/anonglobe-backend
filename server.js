@@ -19,15 +19,22 @@ const io = new Server(server, {
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "8952723564:AAHPEytBkCLcR1l6M4VW-qMA0Q7btHSqvvs";
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "5663722482";
 
-// মেমরি স্টোরেজ
-let waitingQueue = [];
-const activePairs = new Map();
-const chatHistory = new Map();
-const userWarnings = new Map();
-const bannedUsers = new Map();
-const userCountries = new Map();
-const userIPs = new Map();
-const pendingReports = new Map();
+const AWAY_GRACE_MS = 45 * 1000; // ৪৫ সেকেন্ড অপেক্ষা করবে
+
+// মেমরি স্টোরেজ (clientId ভিত্তিক, যাতে মিনিমাইজ করে ফিরলেও চ্যাট না কাটে)
+let waitingQueue = [];             // [clientId]
+const activePairs = new Map();     // clientId -> partnerClientId
+const clientSockets = new Map();   // clientId -> socket.id
+const socketToClient = new Map();  // socket.id -> clientId
+const awayTimers = new Map();      // clientId -> setTimeout handle
+const clientAwayState = new Map(); // clientId -> boolean
+
+const chatHistory = new Map();     // pairKey -> [last 15 messages]
+const userWarnings = new Map();    // ip -> count
+const bannedUsers = new Map();     // ip -> unbanTimestamp
+const userCountries = new Map();   // clientId -> country
+const userIPs = new Map();         // clientId -> ip
+const pendingReports = new Map();  // reportId -> { ip, clientId }
 
 // টেলিগ্রাম API রিকোয়েস্ট হেল্পার (IPv4 ফোর্স করা)
 function telegramRequest(method, body = {}) {
@@ -125,13 +132,11 @@ async function pollTelegramUpdates() {
           const until = Date.now() + hours * 60 * 60 * 1000;
           bannedUsers.set(target.ip, until);
 
-          for (const [sId, sIp] of userIPs.entries()) {
-            if (sIp === target.ip) {
-              const s = io.sockets.sockets.get(sId);
-              if (s) {
-                s.emit('banned', { until });
-                leaveChat(s, 'disconnected');
-              }
+          for (const [cId, cIp] of userIPs.entries()) {
+            if (cIp === target.ip) {
+              const s = getSocketByClient(cId);
+              if (s) s.emit('banned', { until });
+              leaveChat(cId, 'disconnected');
             }
           }
 
@@ -163,7 +168,6 @@ async function pollTelegramUpdates() {
   }
 }
 
-// লিংক, ইমেইল এবং ফোন নাম্বার ডিটেকশন
 function containsForbiddenInfo(text) {
   const urlRegex = /(https?:\/\/|www\.|[a-zA-Z0-9-]+\.(com|net|org|io|me|xyz|info|bd|co|app|link))/i;
   const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/i;
@@ -171,29 +175,79 @@ function containsForbiddenInfo(text) {
   return urlRegex.test(text) || emailRegex.test(text) || phoneRegex.test(text);
 }
 
-// ইউজার IP বের করা
 function getUserIP(socket) {
   const forwarded = socket.handshake.headers['x-forwarded-for'];
   if (forwarded) return forwarded.split(',')[0].trim();
   return socket.handshake.address || socket.id;
 }
 
-// চ্যাট ছাড়ার হ্যান্ডলার
-function leaveChat(socket, reason = 'left') {
-  waitingQueue = waitingQueue.filter(s => s.id !== socket.id);
-  const partnerId = activePairs.get(socket.id);
+function getSocketByClient(clientId) {
+  const sId = clientSockets.get(clientId);
+  return sId ? io.sockets.sockets.get(sId) : null;
+}
 
+function clearAwayTimer(clientId) {
+  const timer = awayTimers.get(clientId);
+  if (timer) {
+    clearTimeout(timer);
+    awayTimers.delete(clientId);
+  }
+}
+
+function markAway(clientId, partnerReason = 'disconnected') {
+  const partnerId = activePairs.get(clientId);
+  if (!partnerId) return;
+
+  if (!clientAwayState.get(clientId)) {
+    clientAwayState.set(clientId, true);
+    const partnerSocket = getSocketByClient(partnerId);
+    if (partnerSocket) {
+      partnerSocket.emit('partner_away');
+    }
+  }
+
+  clearAwayTimer(clientId);
+  const timer = setTimeout(() => {
+    leaveChat(clientId, partnerReason);
+  }, AWAY_GRACE_MS);
+  awayTimers.set(clientId, timer);
+}
+
+function markBack(clientId) {
+  clearAwayTimer(clientId);
+  const wasAway = clientAwayState.get(clientId);
+  clientAwayState.set(clientId, false);
+
+  const partnerId = activePairs.get(clientId);
+  if (partnerId && wasAway) {
+    const partnerSocket = getSocketByClient(partnerId);
+    if (partnerSocket) {
+      partnerSocket.emit('partner_back');
+    }
+  }
+}
+
+// চ্যাট ছাড়ার হ্যান্ডলার
+function leaveChat(clientId, reason = 'left') {
+  clearAwayTimer(clientId);
+  clientAwayState.delete(clientId);
+  waitingQueue = waitingQueue.filter(id => id !== clientId);
+
+  const partnerId = activePairs.get(clientId);
   if (partnerId) {
-    const pairKey = [socket.id, partnerId].sort().join('_');
+    clearAwayTimer(partnerId);
+    clientAwayState.delete(partnerId);
+
+    const pairKey = [clientId, partnerId].sort().join('_');
     chatHistory.delete(pairKey);
 
-    const partnerSocket = io.sockets.sockets.get(partnerId);
+    const partnerSocket = getSocketByClient(partnerId);
     if (partnerSocket) {
       partnerSocket.emit('partner_disconnected', { reason });
     }
 
     activePairs.delete(partnerId);
-    activePairs.delete(socket.id);
+    activePairs.delete(clientId);
   }
 }
 
@@ -203,7 +257,12 @@ app.get('/', (req, res) => {
 
 io.on('connection', (socket) => {
   const ip = getUserIP(socket);
-  userIPs.set(socket.id, ip);
+  const clientId = (socket.handshake.auth && socket.handshake.auth.clientId) || socket.id;
+
+  clientSockets.set(clientId, socket.id);
+  socketToClient.set(socket.id, clientId);
+  userIPs.set(clientId, ip);
+
   io.emit('online_count', io.engine.clientsCount);
 
   // ব্যান চেক
@@ -215,6 +274,24 @@ io.on('connection', (socket) => {
     userWarnings.delete(ip);
   }
 
+  // রিকানেক্ট হলে আগের চ্যাট সিঙ্ক করা
+  socket.on('sync_session', ({ country }) => {
+    if (country) userCountries.set(clientId, country);
+    const partnerId = activePairs.get(clientId);
+    if (partnerId) {
+      markBack(clientId);
+      socket.emit('session_resumed', {
+        partnerCountry: userCountries.get(partnerId) || 'Global 🌍'
+      });
+    } else {
+      socket.emit('session_expired');
+    }
+  });
+
+  // মিনিমাইজ করলে / ফিরে এলে
+  socket.on('user_away', () => markAway(clientId, 'disconnected'));
+  socket.on('user_back', () => markBack(clientId));
+
   // পার্টনার খোঁজা
   socket.on('find_partner', ({ country }) => {
     const currentBan = bannedUsers.get(ip);
@@ -223,29 +300,34 @@ io.on('connection', (socket) => {
       return;
     }
 
-    leaveChat(socket, 'left');
-    userCountries.set(socket.id, country || 'Global 🌍');
-    waitingQueue = waitingQueue.filter(s => s.connected && s.id !== socket.id);
+    leaveChat(clientId, 'left');
+    userCountries.set(clientId, country || 'Global 🌍');
+
+    // কিউ থেকে অফলাইন বা নিজের আইডি বাদ দেওয়া
+    waitingQueue = waitingQueue.filter(id => id !== clientId && getSocketByClient(id));
 
     if (waitingQueue.length > 0) {
-      const partner = waitingQueue.shift();
-      activePairs.set(socket.id, partner.id);
-      activePairs.set(partner.id, socket.id);
+      const partnerId = waitingQueue.shift();
+      activePairs.set(clientId, partnerId);
+      activePairs.set(partnerId, clientId);
 
-      const pairKey = [socket.id, partner.id].sort().join('_');
+      const pairKey = [clientId, partnerId].sort().join('_');
       chatHistory.set(pairKey, []);
 
-      socket.emit('matched', { partnerCountry: userCountries.get(partner.id) || 'Global 🌍' });
-      partner.emit('matched', { partnerCountry: userCountries.get(socket.id) || 'Global 🌍' });
+      const partnerSocket = getSocketByClient(partnerId);
+      socket.emit('matched', { partnerCountry: userCountries.get(partnerId) || 'Global 🌍' });
+      if (partnerSocket) {
+        partnerSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍' });
+      }
     } else {
-      waitingQueue.push(socket);
+      waitingQueue.push(clientId);
       socket.emit('waiting');
     }
   });
 
-  // মেসেজ পাঠানো (ঘোস্ট চ্যাট ফিক্স + ৩ বার ওয়ার্নিংয়ের পর ১ ঘণ্টা ব্যান)
+  // মেসেজ পাঠানো
   socket.on('send_message', (msg) => {
-    const partnerId = activePairs.get(socket.id);
+    const partnerId = activePairs.get(clientId);
     if (!partnerId) {
       socket.emit('partner_disconnected', { reason: 'left' });
       return;
@@ -268,7 +350,7 @@ io.on('connection', (socket) => {
         const until = Date.now() + 60 * 60 * 1000;
         bannedUsers.set(ip, until);
         socket.emit('banned', { until });
-        leaveChat(socket, 'disconnected');
+        leaveChat(clientId, 'disconnected');
         return;
       } else {
         socket.emit('warning', {
@@ -277,13 +359,13 @@ io.on('connection', (socket) => {
       }
     }
 
-    const pairKey = [socket.id, partnerId].sort().join('_');
+    const pairKey = [clientId, partnerId].sort().join('_');
     const history = chatHistory.get(pairKey) || [];
-    history.push({ sender: socket.id, text, time: new Date().toISOString() });
+    history.push({ sender: clientId, text, time: new Date().toISOString() });
     if (history.length > 15) history.shift();
     chatHistory.set(pairKey, history);
 
-    const partnerSocket = io.sockets.sockets.get(partnerId);
+    const partnerSocket = getSocketByClient(partnerId);
     if (partnerSocket) {
       partnerSocket.emit('receive_message', msg);
     }
@@ -291,9 +373,9 @@ io.on('connection', (socket) => {
 
   // রিঅ্যাকশন
   socket.on('react_message', (data) => {
-    const partnerId = activePairs.get(socket.id);
+    const partnerId = activePairs.get(clientId);
     if (!partnerId) return;
-    const partnerSocket = io.sockets.sockets.get(partnerId);
+    const partnerSocket = getSocketByClient(partnerId);
     if (partnerSocket) {
       partnerSocket.emit('receive_reaction', data);
     }
@@ -301,36 +383,36 @@ io.on('connection', (socket) => {
 
   // টাইপিং ইন্ডিকেটর
   socket.on('typing', (isTyping) => {
-    const partnerId = activePairs.get(socket.id);
+    const partnerId = activePairs.get(clientId);
     if (!partnerId) return;
-    const partnerSocket = io.sockets.sockets.get(partnerId);
+    const partnerSocket = getSocketByClient(partnerId);
     if (partnerSocket) {
       partnerSocket.emit('partner_typing', isTyping);
     }
   });
 
-  // ইউজার রিপোর্ট (অ্যাকশন বাটনসহ)
+  // ইউজার রিপোর্ট
   socket.on('report_user', ({ reason, note }) => {
-    const partnerId = activePairs.get(socket.id);
+    const partnerId = activePairs.get(clientId);
     if (!partnerId) return;
 
     const reportedIP = userIPs.get(partnerId) || partnerId;
     const reportId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    pendingReports.set(reportId, { ip: reportedIP, socketId: partnerId });
+    pendingReports.set(reportId, { ip: reportedIP, clientId: partnerId });
 
     setTimeout(() => pendingReports.delete(reportId), 60 * 60 * 1000);
 
-    const pairKey = [socket.id, partnerId].sort().join('_');
+    const pairKey = [clientId, partnerId].sort().join('_');
     const history = chatHistory.get(pairKey) || [];
     const formattedHistory = history
-      .map(m => `${m.sender === socket.id ? 'Reporter' : 'Reported'}: ${m.text}`)
+      .map(m => `${m.sender === clientId ? 'Reporter' : 'Reported'}: ${m.text}`)
       .join('\n');
 
     const reportText = [
       '🚨 AnonGlobe Report',
       `Reason: ${reason || 'Not specified'}`,
       `Note: ${note || 'None'}`,
-      `Reporter Country: ${userCountries.get(socket.id) || 'Global'}`,
+      `Reporter Country: ${userCountries.get(clientId) || 'Global'}`,
       `Reported Country: ${userCountries.get(partnerId) || 'Global'}`,
       `Reported IP: ${reportedIP}`,
       '--- Last 15 Messages ---',
@@ -340,12 +422,19 @@ io.on('connection', (socket) => {
     sendTelegramReport(reportText, reportId);
   });
 
-  socket.on('leave_chat', () => leaveChat(socket, 'left'));
+  // নিজে থেকে Next / Stop চাপলে সাথে সাথেই left দেখাবে
+  socket.on('leave_chat', () => leaveChat(clientId, 'left'));
 
+  // ব্রাউজার মিনিমাইজ বা নেট চলে গেলে সাথে সাথে না কেটে ৪৫ সেকেন্ড অপেক্ষা করবে
   socket.on('disconnect', () => {
-    leaveChat(socket, 'disconnected');
-    userCountries.delete(socket.id);
-    userIPs.delete(socket.id);
+    socketToClient.delete(socket.id);
+    if (clientSockets.get(clientId) === socket.id) {
+      clientSockets.delete(clientId);
+      waitingQueue = waitingQueue.filter(id => id !== clientId);
+      if (activePairs.has(clientId)) {
+        markAway(clientId, 'disconnected');
+      }
+    }
     io.emit('online_count', io.engine.clientsCount);
   });
 });
