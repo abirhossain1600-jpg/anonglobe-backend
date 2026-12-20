@@ -354,6 +354,7 @@ io.on('connection', (socket) => {
   socket.on('user_away', () => markAway(clientId, 'disconnected'));
   socket.on('user_back', () => markBack(clientId));
 
+  // ===== ফ্রেন্ড চ্যাট রিকোয়েস্ট সিস্টেম (Accept / Ignore Popup) =====
   socket.on('start_friend_chat', ({ friendId, country }) => {
     const currentBan = bannedUsers.get(ip);
     if (currentBan && Date.now() < currentBan.until) {
@@ -362,7 +363,6 @@ io.on('connection', (socket) => {
     }
     userCountries.set(clientId, country || 'Global 🌍');
 
-    // একই ফ্রেন্ডের সাথেই চ্যাট চললে
     if (activePairs.get(clientId) === friendId) {
       socket.emit('friend_unavailable', { message: 'You are already chatting with him/her!' });
       return;
@@ -373,21 +373,53 @@ io.on('connection', (socket) => {
       socket.emit('friend_unavailable', { message: 'Your friend is currently offline.' });
       return;
     }
-    if (activePairs.has(friendId)) {
-      socket.emit('friend_unavailable', { message: 'Your friend is currently in another chat.' });
+
+    // সরাসরি কানেক্ট না করে ফ্রেন্ডের কাছে রিকোয়েস্ট পপআপ পাঠানো
+    friendSocket.emit('incoming_friend_request', {
+      fromId: clientId,
+      fromCountry: userCountries.get(clientId) || 'Global 🌍'
+    });
+    socket.emit('friend_request_sent', { friendId });
+  });
+
+  socket.on('respond_friend_request', ({ fromId, accept }) => {
+    const requesterSocket = getSocketByClient(fromId);
+    if (!accept) {
+      if (requesterSocket) {
+        requesterSocket.emit('friend_request_declined', {
+          message: 'Your friend is currently busy.'
+        });
+      }
       return;
     }
 
-    leaveChat(clientId, 'left');
-    activePairs.set(clientId, friendId);
-    activePairs.set(friendId, clientId);
+    if (!requesterSocket) {
+      socket.emit('friend_unavailable', { message: 'Your friend went offline.' });
+      return;
+    }
 
-    const pairKey = [clientId, friendId].sort().join('_');
+    // দুইজনের আগের চ্যাট থাকলে লিভ নেওয়া
+    leaveChat(clientId, 'left');
+    leaveChat(fromId, 'left');
+
+    activePairs.set(clientId, fromId);
+    activePairs.set(fromId, clientId);
+
+    const pairKey = [clientId, fromId].sort().join('_');
     chatHistory.set(pairKey, []);
     chatMeta.set(pairKey, { counts: {}, tainted: true, offered: true, isFriend: true, declined: false, responses: {} });
 
-    socket.emit('matched', { partnerCountry: userCountries.get(friendId) || 'Global 🌍', isFriend: true, partnerId: friendId });
-    friendSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍', isFriend: true, partnerId: clientId });
+    socket.emit('matched', { partnerCountry: userCountries.get(fromId) || 'Global 🌍', isFriend: true, partnerId: fromId });
+    requesterSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍', isFriend: true, partnerId: clientId });
+  });
+
+  // ===== Mutual Unfriend (দুজনের কাছ থেকেই রিমুভ) =====
+  socket.on('unfriend_user', ({ friendId }) => {
+    if (!friendId) return;
+    const friendSocket = getSocketByClient(friendId);
+    if (friendSocket) {
+      friendSocket.emit('removed_by_friend', { friendId: clientId });
+    }
   });
 
   socket.on('find_partner', ({ country }) => {
