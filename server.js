@@ -4,18 +4,28 @@ const https = require('https');
 const { Server } = require('socket.io');
 const cors = require('cors');
 
+const ALLOWED_ORIGINS = [
+  "https://anonglobe.vercel.app",
+  "https://anonglobe-frontend.vercel.app"
+];
+
 const app = express();
-app.use(cors());
+app.use(cors({ origin: ALLOWED_ORIGINS }));
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: "*", methods: ["GET", "POST"] }
+  cors: { origin: ALLOWED_ORIGINS, methods: ["GET", "POST"] }
 });
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "8952723564:AAHPEytBkCLcR1l6M4VW-qMA0Q7btHSqvvs";
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || "5663722482";
 
 const AWAY_GRACE_MS = 45 * 1000;
+
+// ===== DDoS ও স্প্যাম প্রোটেকশন =====
+const ipConnectionCount = new Map();
+const MAX_CONN_PER_IP = 3;
+const msgRateLimit = new Map();
 
 let waitingQueue = [];
 const activePairs = new Map();
@@ -264,6 +274,16 @@ app.get('/', (req, res) => { res.send('AnonGlobe Backend is running!'); });
 
 io.on('connection', (socket) => {
   const ip = getUserIP(socket);
+
+  // একই IP থেকে অতিরিক্ত কানেকশন ব্লক (DDoS Protection)
+  const currentConns = (ipConnectionCount.get(ip) || 0) + 1;
+  if (currentConns > MAX_CONN_PER_IP) {
+    socket.emit('warning', { message: 'Too many connections from your IP.' });
+    socket.disconnect(true);
+    return;
+  }
+  ipConnectionCount.set(ip, currentConns);
+
   const clientId = (socket.handshake.auth && socket.handshake.auth.clientId) || socket.id;
 
   clientSockets.set(clientId, socket.id);
@@ -427,6 +447,13 @@ io.on('connection', (socket) => {
   });
 
   socket.on('send_message', (msg) => {
+    // মেসেজ স্প্যাম আটকানোর জন্য (প্রতি সেকেন্ডে সর্বোচ্চ ৫টি মেসেজ)
+    const now = Date.now();
+    const lastMsgs = (msgRateLimit.get(ip) || []).filter(t => now - t < 1000);
+    if (lastMsgs.length >= 5) return;
+    lastMsgs.push(now);
+    msgRateLimit.set(ip, lastMsgs);
+
     const partnerId = activePairs.get(clientId);
     if (!partnerId) {
       socket.emit('partner_disconnected', { reason: 'left' });
@@ -563,6 +590,11 @@ io.on('connection', (socket) => {
   socket.on('leave_chat', () => leaveChat(clientId, 'left'));
 
   socket.on('disconnect', () => {
+    // ডিসকানেক্ট হলে IP কানেকশন কাউন্টার কমানো
+    const leftConns = (ipConnectionCount.get(ip) || 1) - 1;
+    if (leftConns <= 0) ipConnectionCount.delete(ip);
+    else ipConnectionCount.set(ip, leftConns);
+
     socketToClient.delete(socket.id);
     if (clientSockets.get(clientId) === socket.id) {
       clientSockets.delete(clientId);
