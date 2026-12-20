@@ -495,6 +495,24 @@ io.on('connection', (socket) => {
     if (partnerSocket) partnerSocket.emit('receive_message', msg);
   });
 
+  // ===== নতুন: মেসেজ এডিট (Edit) =====
+  socket.on('edit_message', ({ id, text }) => {
+    const partnerId = activePairs.get(clientId);
+    if (!partnerId) return;
+    const cleanText = (text || '').trim();
+    if (!cleanText) return;
+    const partnerSocket = getSocketByClient(partnerId);
+    if (partnerSocket) partnerSocket.emit('message_edited', { id, text: cleanText });
+  });
+
+  // ===== নতুন: মেসেজ রিমুভ (Remove) =====
+  socket.on('remove_message', ({ id }) => {
+    const partnerId = activePairs.get(clientId);
+    if (!partnerId) return;
+    const partnerSocket = getSocketByClient(partnerId);
+    if (partnerSocket) partnerSocket.emit('message_removed', { id });
+  });
+
   socket.on('react_message', (data) => {
     const partnerId = activePairs.get(clientId);
     if (!partnerId) return;
