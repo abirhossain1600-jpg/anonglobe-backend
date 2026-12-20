@@ -24,8 +24,7 @@ const socketToClient = new Map();
 const awayTimers = new Map();
 const clientAwayState = new Map();
 
-// চ্যাট সেশন ট্র্যাকিং ("Not strangers anymore" ফিচারের জন্য)
-const chatMeta = new Map();        // pairKey -> { counts: {}, tainted: false, offered: false, isFriend: false, responses: {} }
+const chatMeta = new Map();
 const chatHistory = new Map();
 const userWarnings = new Map();
 const bannedUsers = new Map();
@@ -181,7 +180,6 @@ async function pollTelegramUpdates() {
   finally { setTimeout(pollTelegramUpdates, 2000); }
 }
 
-// ফ্রেন্ড চ্যাটে লিংক অনুমোদিত, কিন্তু ফোন নাম্বার সবসময় ব্লকড
 function findForbiddenContent(text, isFriend = false) {
   const phoneMatch = text.match(/(\+?\d[\d\s\-()]{7,}\d)/);
   if (phoneMatch) return { reason: 'Sharing Phone Number', word: phoneMatch[0] };
@@ -196,7 +194,6 @@ function findForbiddenContent(text, isFriend = false) {
   return null;
 }
 
-// ফ্রেন্ড অফার সেফটি চেক (বাজে কথা বা ১৮ বছরের কম বললে অফার বন্ধ থাকবে)
 function isUnsafeForFriendOffer(text) {
   const badPattern = /(under\s?18|i\s?am\s?1[0-7]|porn|sex|nude|fuck|bitch|madarchod|magi|khanki|bal|choda)/i;
   return badPattern.test(text);
@@ -283,6 +280,28 @@ io.on('connection', (socket) => {
     userWarnings.delete(ip);
   }
 
+  // ফ্রেন্ডদের Online / Busy / Offline স্ট্যাটাস চেক
+  socket.on('check_friends_status', ({ friendIds }) => {
+    const statuses = {};
+    if (Array.isArray(friendIds)) {
+      friendIds.forEach(fid => {
+        const s = getSocketByClient(fid);
+        if (!s) statuses[fid] = 'offline';
+        else if (activePairs.has(fid)) statuses[fid] = 'busy';
+        else statuses[fid] = 'online';
+      });
+    }
+    socket.emit('friends_status_result', statuses);
+  });
+
+  // Seen সিগন্যাল অপরজনকে পাঠানো
+  socket.on('messages_seen', () => {
+    const partnerId = activePairs.get(clientId);
+    if (!partnerId) return;
+    const partnerSocket = getSocketByClient(partnerId);
+    if (partnerSocket) partnerSocket.emit('partner_seen');
+  });
+
   socket.on('submit_appeal', ({ banId, message }) => {
     const cleanMsg = (message || '').trim().slice(0, 1000);
     if (!banId || !cleanMsg) {
@@ -315,7 +334,6 @@ io.on('connection', (socket) => {
   socket.on('user_away', () => markAway(clientId, 'disconnected'));
   socket.on('user_back', () => markBack(clientId));
 
-  // ফ্রেন্ড লিস্ট থেকে সরাসরি চ্যাট শুরু করা
   socket.on('start_friend_chat', ({ friendId, country }) => {
     const currentBan = bannedUsers.get(ip);
     if (currentBan && Date.now() < currentBan.until) {
@@ -323,6 +341,13 @@ io.on('connection', (socket) => {
       return;
     }
     userCountries.set(clientId, country || 'Global 🌍');
+
+    // একই ফ্রেন্ডের সাথেই চ্যাট চললে
+    if (activePairs.get(clientId) === friendId) {
+      socket.emit('friend_unavailable', { message: 'You are already chatting with him/her!' });
+      return;
+    }
+
     const friendSocket = getSocketByClient(friendId);
     if (!friendSocket) {
       socket.emit('friend_unavailable', { message: 'Your friend is currently offline.' });
@@ -339,7 +364,7 @@ io.on('connection', (socket) => {
 
     const pairKey = [clientId, friendId].sort().join('_');
     chatHistory.set(pairKey, []);
-    chatMeta.set(pairKey, { counts: {}, tainted: true, offered: true, isFriend: true, responses: {} });
+    chatMeta.set(pairKey, { counts: {}, tainted: true, offered: true, isFriend: true, declined: false, responses: {} });
 
     socket.emit('matched', { partnerCountry: userCountries.get(friendId) || 'Global 🌍', isFriend: true, partnerId: friendId });
     friendSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍', isFriend: true, partnerId: clientId });
@@ -362,7 +387,7 @@ io.on('connection', (socket) => {
 
       const pairKey = [clientId, partnerId].sort().join('_');
       chatHistory.set(pairKey, []);
-      chatMeta.set(pairKey, { counts: { [clientId]: 0, [partnerId]: 0 }, tainted: false, offered: false, isFriend: false, responses: {} });
+      chatMeta.set(pairKey, { counts: { [clientId]: 0, [partnerId]: 0 }, tainted: false, offered: false, isFriend: false, declined: false, responses: {} });
 
       const partnerSocket = getSocketByClient(partnerId);
       socket.emit('matched', { partnerCountry: userCountries.get(partnerId) || 'Global 🌍', isFriend: false, partnerId });
@@ -375,7 +400,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Not Strangers Anymore রেসপন্স
   socket.on('friend_response', ({ accept }) => {
     const partnerId = activePairs.get(clientId);
     if (!partnerId) return;
@@ -392,6 +416,8 @@ io.on('connection', (socket) => {
     meta.responses[clientId] = true;
     if (meta.responses[partnerId]) {
       meta.isFriend = true;
+      meta.offered = true;
+      meta.tainted = true;
       const partnerSocket = getSocketByClient(partnerId);
       socket.emit('friend_matched', { friendId: partnerId, country: userCountries.get(partnerId) || 'Global 🌍' });
       if (partnerSocket) {
@@ -446,13 +472,13 @@ io.on('connection', (socket) => {
       }
     }
 
-    if (meta && !meta.isFriend) {
+    if (meta && !meta.isFriend && !meta.offered && !meta.tainted && !meta.declined) {
       if (isUnsafeForFriendOffer(text)) meta.tainted = true;
       meta.counts[clientId] = (meta.counts[clientId] || 0) + 1;
 
       const myCount = meta.counts[clientId] || 0;
       const partnerCount = meta.counts[partnerId] || 0;
-      if (!meta.offered && !meta.tainted && myCount >= 10 && partnerCount >= 10) {
+      if (!meta.tainted && myCount >= 10 && partnerCount >= 10) {
         meta.offered = true;
         const partnerSocket = getSocketByClient(partnerId);
         socket.emit('friend_offer_available');
