@@ -391,16 +391,22 @@ io.on('connection', (socket) => {
     socket.emit('friend_request_sent', { friendId });
   });
 
-  socket.on('respond_friend_request', ({ fromId, accept }) => {
+    socket.on('respond_friend_request', ({ fromId, accept, unfriended }) => {
     const requesterSocket = getSocketByClient(fromId);
     if (!accept) {
       if (requesterSocket) {
-        requesterSocket.emit('friend_request_declined', {
-          message: 'Your friend is currently busy.'
-        });
+        if (unfriended) {
+          // সরাসরি জানিয়ে দেওয়া যে তাকে আনফ্রেন্ড করা হয়েছে, এতে ওর লিস্ট থেকেও অটো মুছে যাবে
+          requesterSocket.emit('removed_by_friend', { friendId: clientId });
+        } else {
+          requesterSocket.emit('friend_request_declined', {
+            message: 'Your friend is currently busy.'
+          });
+        }
       }
       return;
     }
+
 
     if (!requesterSocket) {
       socket.emit('friend_unavailable', { message: 'Your friend went offline.' });
