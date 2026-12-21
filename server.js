@@ -289,7 +289,7 @@ io.on('connection', (socket) => {
   clientSockets.set(clientId, socket.id);
   socketToClient.set(socket.id, clientId);
   userIPs.set(clientId, ip);
-  io.emit('online_count', io.engine.clientsCount);
+  io.emit('online_count', clientSockets.size);
 
   const banRecord = bannedUsers.get(ip);
   if (banRecord && Date.now() < banRecord.until) {
@@ -633,7 +633,7 @@ io.on('connection', (socket) => {
       waitingQueue = waitingQueue.filter(id => id !== clientId);
       if (activePairs.has(clientId)) markAway(clientId, 'disconnected');
     }
-    io.emit('online_count', io.engine.clientsCount);
+    io.emit('online_count', clientSockets.size);
   });
 });
 
@@ -641,4 +641,7 @@ const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log(`AnonGlobe server running on port ${PORT}`);
   pollTelegramUpdates();
+  setInterval(() => {
+    io.emit('online_count', clientSockets.size);
+  }, 10000);
 });
