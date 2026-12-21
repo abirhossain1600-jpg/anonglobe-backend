@@ -42,6 +42,7 @@ const banIdToIP = new Map();
 const userCountries = new Map();
 const userIPs = new Map();
 const pendingReports = new Map();
+const pendingUnfriends = new Map(); // অফলাইনে থাকা ফ্রেন্ডদের আনফ্রেন্ড লিস্ট সেভ রাখার জন্য
 
 function generateBanId() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -342,6 +343,14 @@ io.on('connection', (socket) => {
 
   socket.on('sync_session', ({ country }) => {
     if (country) userCountries.set(clientId, country);
+
+    // অফলাইনে থাকাকালীন কেউ আনফ্রেন্ড করে থাকলে এখন তা সিঙ্ক করে দেওয়া
+    const queued = pendingUnfriends.get(clientId);
+    if (queued && queued.length > 0) {
+      queued.forEach(removerId => socket.emit('removed_by_friend', { friendId: removerId }));
+      pendingUnfriends.delete(clientId);
+    }
+
     const partnerId = activePairs.get(clientId);
     if (partnerId) {
       markBack(clientId);
@@ -413,12 +422,19 @@ io.on('connection', (socket) => {
     requesterSocket.emit('matched', { partnerCountry: userCountries.get(clientId) || 'Global 🌍', isFriend: true, partnerId: clientId });
   });
 
-  // ===== Mutual Unfriend (দুজনের কাছ থেকেই রিমুভ) =====
+  // ===== Mutual Unfriend (অনলাইন ও অফলাইন—দুজনের কাছ থেকেই রিমুভ) =====
   socket.on('unfriend_user', ({ friendId }) => {
     if (!friendId) return;
     const friendSocket = getSocketByClient(friendId);
     if (friendSocket) {
       friendSocket.emit('removed_by_friend', { friendId: clientId });
+    } else {
+      // অফলাইনে থাকলে কিউতে রেখে দেওয়া, অনলাইনে এলেই মুছে যাবে
+      const list = pendingUnfriends.get(friendId) || [];
+      if (!list.includes(clientId)) {
+        list.push(clientId);
+        pendingUnfriends.set(friendId, list);
+      }
     }
   });
 
