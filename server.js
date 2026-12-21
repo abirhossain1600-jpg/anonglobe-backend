@@ -514,20 +514,25 @@ io.on('connection', (socket) => {
         const newBan = {
           until, banId,
           reason: violation.reason,
-          desc: isFriend ? 'Phone numbers are forbidden even in friend chats.' : 'You kept sending forbidden links, emails, or phone numbers after the warnings.',
+          desc: isFriend
+            ? 'Phone numbers are forbidden even in friend chats.'
+            : 'You kept sending forbidden links, emails, or phone numbers after the warnings.',
           word: violation.word
         };
         bannedUsers.set(ip, newBan);
         banIdToIP.set(banId, ip);
         socket.emit('banned', newBan);
+        socket.emit('message_blocked', { id: msg.id });
         leaveChat(clientId, 'disconnected');
         return;
       } else {
         socket.emit('warning', {
           message: isFriend
-            ? `Warning ${count}/3: Phone numbers are strictly forbidden, even between friends!`
-            : `Warning ${count}/3: Links, emails & phone numbers are strictly forbidden! 3rd violation = 1 hour ban.`
+            ? `Warning ${count}/3: Phone numbers are strictly forbidden, even between friends! (Message blocked)`
+            : `Warning ${count}/3: Links, emails & phone numbers are strictly forbidden! (Message blocked)`
         });
+        socket.emit('message_blocked', { id: msg.id });
+        return;
       }
     }
 
